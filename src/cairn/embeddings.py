@@ -235,9 +235,12 @@ class GeminiEmbeddingProvider:
             for text in texts
         ]
         body = await _post_json_with_retries(
-            url=f"{self.base_url}/{model_path}:batchEmbedContents?key={self.api_key}",
+            url=f"{self.base_url}/{model_path}:batchEmbedContents",
             payload={"requests": requests_payload},
-            headers={"Content-Type": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": self.api_key,
+            },
             client=self._client,
             max_retries=self._max_retries,
             timeout_s=self._timeout_s,

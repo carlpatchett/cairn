@@ -105,6 +105,7 @@ async def test_gemini_embedding_provider_payload_and_normalization() -> None:
 
     def handler(request: httpx.Request) -> httpx.Response:
         captured["url"] = str(request.url)
+        captured["api_key_header"] = request.headers.get("x-goog-api-key")
         captured["body"] = json.loads(request.content)
         return httpx.Response(
             200,
@@ -126,10 +127,140 @@ async def test_gemini_embedding_provider_payload_and_normalization() -> None:
         vecs = await provider.embed(["hello world"])
 
     assert "models/text-embedding-004:batchEmbedContents" in str(captured["url"])
-    assert "key=gem-test" in str(captured["url"])
+    assert "key=" not in str(captured["url"])
+    assert captured["api_key_header"] == "gem-test"
     assert len(vecs) == 1
     assert math.isclose(vecs[0][0], 0.6, rel_tol=1e-6)
     assert math.isclose(vecs[0][1], 0.8, rel_tol=1e-6)
+
+
+@pytest.mark.asyncio
+async def test_embedding_provider_retries_transient_429_and_503(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr("cairn.embeddings.asyncio.sleep", fake_sleep)
+
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(429, json={"error": "rate_limited"})
+        if attempts == 2:
+            return httpx.Response(503, json={"error": "unavailable"})
+        return httpx.Response(
+            200,
+            json={"data": [{"index": 0, "embedding": [3.0, 4.0, 0.0, 0.0]}]},
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        provider = OpenAIEmbeddingProvider(
+            api_key="sk-test",
+            model="text-embedding-3-small",
+            dim=4,
+            base_url="https://api.example.test/v1",
+            client=client,
+            max_retries=2,
+        )
+        vecs = await provider.embed(["retry me"])
+
+    assert attempts == 3
+    assert len(sleeps) == 2
+    assert len(vecs) == 1
+    assert math.isclose(vecs[0][0], 0.6, rel_tol=1e-6)
+
+
+@pytest.mark.asyncio
+async def test_embedding_provider_exhausted_retries_raises_http_status_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fake_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr("cairn.embeddings.asyncio.sleep", fake_sleep)
+
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(503, json={"error": "down"})
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        provider = OpenAIEmbeddingProvider(
+            api_key="sk-test",
+            model="text-embedding-3-small",
+            dim=4,
+            base_url="https://api.example.test/v1",
+            client=client,
+            max_retries=2,
+        )
+        with pytest.raises(httpx.HTTPStatusError):
+            await provider.embed(["always failing"])
+
+    assert attempts == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"data": []},  # mismatched item count
+        {"data": [{"index": 0, "embedding": "not-a-list"}]},  # malformed vector
+        ["not-an-object"],  # non-object JSON payload
+    ],
+)
+async def test_openai_embedding_provider_malformed_response_raises_value_error(
+    payload: object,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        provider = OpenAIEmbeddingProvider(
+            api_key="sk-test",
+            model="text-embedding-3-small",
+            dim=4,
+            base_url="https://api.example.test/v1",
+            client=client,
+        )
+        with pytest.raises(ValueError):
+            await provider.embed(["hello"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"embeddings": []},  # mismatched item count
+        {"embeddings": [{"values": "not-a-list"}]},  # malformed vector
+    ],
+)
+async def test_gemini_embedding_provider_malformed_response_raises_value_error(
+    payload: object,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        provider = GeminiEmbeddingProvider(
+            api_key="gem-test",
+            model="text-embedding-004",
+            dim=4,
+            client=client,
+        )
+        with pytest.raises(ValueError):
+            await provider.embed(["hello"])
 
 
 def test_build_embedding_provider_factory() -> None:
