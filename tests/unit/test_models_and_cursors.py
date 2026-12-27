@@ -87,6 +87,9 @@ def test_settings_defaults_and_env_prefix(monkeypatch: pytest.MonkeyPatch) -> No
     assert overridden.llm_provider == "openai"
     assert overridden.api_token == "secret-token"
 
+    monkeypatch.setenv("CAIRN_API_PORT", "tcp://10.96.242.139:8080")
+    assert Settings().api_port == 8000
+
 
 def test_domain_and_api_models_validate_and_reject_invalid_literals() -> None:
     now = datetime(2026, 12, 27, 15, 0, 0, tzinfo=UTC)

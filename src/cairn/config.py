@@ -1,7 +1,8 @@
 """Application configuration loaded from CAIRN_* environment variables."""
 
-from typing import Literal
+from typing import Any, Literal
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -32,3 +33,11 @@ class Settings(BaseSettings):
     anthropic_api_key: str | None = None
     llm_model: str | None = None
     embed_model: str | None = None
+
+    @field_validator("api_port", mode="before")
+    @classmethod
+    def _ignore_k8s_service_link_port(cls, value: Any) -> Any:
+        """Ignore Kubernetes auto-injected CAIRN_API_PORT=tcp://<ip>:<port> service links."""
+        if isinstance(value, str) and value.startswith(("tcp://", "udp://")):
+            return 8000
+        return value

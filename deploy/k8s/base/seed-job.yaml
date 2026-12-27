@@ -13,6 +13,7 @@ spec:
         app: kb-seed
         app.kubernetes.io/part-of: cairn
     spec:
+      enableServiceLinks: false
       restartPolicy: OnFailure
       securityContext:
         runAsNonRoot: true

@@ -32,6 +32,7 @@ spec:
         app: cairn-api
         app.kubernetes.io/part-of: cairn
     spec:
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001

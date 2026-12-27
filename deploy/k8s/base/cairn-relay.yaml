@@ -16,6 +16,7 @@ spec:
         app: cairn-relay
         app.kubernetes.io/part-of: cairn
     spec:
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
