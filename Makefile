@@ -1,5 +1,5 @@
 SHELL := /bin/bash
-export PATH := /Users/carlpatchett/.local/bin:/Users/carlpatchett/.orbstack/bin:/opt/homebrew/bin:$(PATH)
+export PATH := $(HOME)/.local/bin:$(HOME)/.orbstack/bin:/opt/homebrew/bin:$(PATH)
 
 KIND_CLUSTER ?= cairn-local
 IMAGE_TAG ?= cairn:local
