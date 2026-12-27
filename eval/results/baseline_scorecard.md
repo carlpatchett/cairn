@@ -4,7 +4,7 @@
 - **Seeded KB Documents:** `12`
 - **Evaluated Incidents:** `54`
 - **Tier-1 Fast-Routed Count:** `6`
-- **Latency (p50 / p95):** `4.074 ms` / `4.994 ms`
+- **Latency (p50 / p95):** `3.585 ms` / `5.007 ms`
 - **Total Estimated LLM Cost:** `$0.000000`
 
 ## Quality Gates

@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: cairn
+          POSTGRES_PASSWORD: cairn
+          POSTGRES_DB: cairn
+        ports:
+          - 5439:5432
+        options: >-
+          --health-cmd="pg_isready -U cairn -d cairn"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+
+    env:
+      CAIRN_DATABASE_URL: postgresql://cairn:cairn@127.0.0.1:5439/cairn
+      CAIRN_NATS_URL: nats://127.0.0.1:4229
+      CAIRN_LLM_PROVIDER: offline
+      CAIRN_EMBED_PROVIDER: offline
+      CAIRN_EMBED_DIM: "256"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Validate Docker Compose config
+        run: docker compose config --quiet
+
+      - name: Lint (ruff)
+        run: uv run --no-sync ruff check src tests
+
+      - name: Typecheck (mypy --strict)
+        run: uv run --no-sync mypy --strict src tests
+
+      - name: Start NATS JetStream container
+        run: |
+          docker run -d --name cairn-nats \
+            -p 127.0.0.1:4229:4222 \
+            -p 127.0.0.1:8229:8222 \
+            nats:2.10-alpine -js -m 8222
+          for _ in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:8229/healthz >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "NATS JetStream failed to become healthy" >&2
+          exit 1
+
+      - name: Run unit and integration tests
+        run: uv run --no-sync pytest
+
+      - name: Run PostgreSQL CI evaluation harness and enforce quality gates
+        run: uv run --no-sync cairn-eval

@@ -1,0 +1,81 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: cairn-api
+  labels:
+    app: cairn-api
+    app.kubernetes.io/part-of: cairn
+spec:
+  type: ClusterIP
+  selector:
+    app: cairn-api
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cairn-api
+  labels:
+    app: cairn-api
+    app.kubernetes.io/part-of: cairn
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: cairn-api
+  template:
+    metadata:
+      labels:
+        app: cairn-api
+        app.kubernetes.io/part-of: cairn
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+      containers:
+        - name: cairn-api
+          image: cairn:local
+          imagePullPolicy: IfNotPresent
+          command: ["cairn-api"]
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - name: CAIRN_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: cairn-db-credentials
+                  key: CAIRN_DATABASE_URL
+            - name: CAIRN_EMBED_PROVIDER
+              value: offline
+            - name: CAIRN_EMBED_DIM
+              value: "256"
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 384Mi
