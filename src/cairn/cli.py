@@ -8,6 +8,7 @@ import contextlib
 import logging
 import re
 import signal
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ from psycopg_pool import AsyncConnectionPool
 from cairn.api.app import create_app
 from cairn.config import Settings
 from cairn.embeddings import build_embedding_provider
+from cairn.eval.harness import run_evaluation
 from cairn.kb_chunker import chunk_markdown
 from cairn.llm.providers import build_llm_provider
 from cairn.models import DocType
@@ -183,6 +185,49 @@ def run_seed(argv: Sequence[str] | None = None) -> None:
     asyncio.run(_run_seed_async(settings, args.kb_dir))
 
 
-def run_eval() -> None:
-    """Run the Cairn evaluation harness (wired in Task 6)."""
-    raise RuntimeError("cairn-eval is wired in Task 6")
+def run_eval(argv: Sequence[str] | None = None) -> None:
+    """Run the PostgreSQL CI evaluation harness (`cairn-eval`) and enforce quality gates."""
+    logging.basicConfig(level=logging.INFO)
+    parser = argparse.ArgumentParser(prog="cairn-eval")
+    parser.add_argument(
+        "--kb-dir",
+        type=Path,
+        default=Path("eval/kb"),
+        help="Directory containing markdown runbooks and postmortems.",
+    )
+    parser.add_argument(
+        "--corpus",
+        type=Path,
+        default=Path("eval/corpus/incidents.jsonl"),
+        help="Path to the labeled JSONL evaluation corpus.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path("eval/results"),
+        help="Output directory for baseline_scorecard.json and baseline_scorecard.md.",
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    settings = Settings()
+    scorecard = asyncio.run(
+        run_evaluation(
+            settings=settings,
+            kb_dir=args.kb_dir,
+            corpus_path=args.corpus,
+            output_dir=args.output_dir,
+        )
+    )
+    logger.info(
+        "Cairn eval finished: cases=%d severity=%.4f recall@3=%.4f cluster_f1=%.4f "
+        "unverified=%.4f adversarial=%.4f tier1=%d passed=%s",
+        scorecard.total_cases,
+        scorecard.severity_accuracy,
+        scorecard.retrieval_recall_at_3,
+        scorecard.cluster_f1,
+        scorecard.unverified_citation_rate,
+        scorecard.adversarial_catch_rate,
+        scorecard.tier1_routed_count,
+        scorecard.passed_gates,
+    )
+    if not scorecard.passed_gates:
+        sys.exit(1)

@@ -176,7 +176,29 @@ async def test_get_missing_incident_returns_404_problem_json() -> None:
         assert resp.json()["status"] == 404
 
 
-def test_run_eval_placeholder_raises() -> None:
-    """Task 5 placeholder for cairn-eval raises expected RuntimeError until Task 6."""
-    with pytest.raises(RuntimeError, match="cairn-eval is wired in Task 6"):
-        run_eval()
+def test_run_eval_exits_nonzero_when_gates_fail(monkeypatch: pytest.MonkeyPatch) -> None:
+    """cairn-eval CLI exits with code 1 when scorecard.passed_gates is False."""
+    from cairn import cli
+    from cairn.eval.harness import EvalScorecard
+
+    failing_scorecard = EvalScorecard(
+        total_cases=54,
+        severity_accuracy=0.70,
+        retrieval_recall_at_3=0.90,
+        cluster_f1=0.85,
+        unverified_citation_rate=0.0,
+        adversarial_catch_rate=1.0,
+        tier1_routed_count=6,
+        p50_latency_ms=5.0,
+        p95_latency_ms=10.0,
+        total_estimated_cost_usd=0.0,
+        passed_gates=False,
+    )
+
+    async def _fake_run_evaluation(*args: object, **kwargs: object) -> EvalScorecard:
+        return failing_scorecard
+
+    monkeypatch.setattr(cli, "run_evaluation", _fake_run_evaluation)
+    with pytest.raises(SystemExit) as exc_info:
+        run_eval([])
+    assert exc_info.value.code == 1
