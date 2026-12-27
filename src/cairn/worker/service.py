@@ -149,7 +149,11 @@ class TriageWorker:
                 span.set_attribute("cairn.incident_id", str(incident_id))
 
                 incident = await self._repo.get_incident_for_processing(incident_id)
-                if incident is not None and incident.status in ("TRIAGED", "NEEDS_HUMAN_REVIEW"):
+                if incident is not None and incident.status in (
+                    "TRIAGED",
+                    "NEEDS_HUMAN_REVIEW",
+                    "FAILED",
+                ):
                     span.set_attribute("cairn.skipped_terminal", True)
                     await msg.ack()
                     return
@@ -204,14 +208,14 @@ class TriageWorker:
     ) -> None:
         """Connect to NATS JetStream, pull messages, and serve HTTP health/readiness probes."""
         probe_server: asyncio.Server | None = None
-        if self._settings.worker_probe_port > 0:
-            probe_server = await start_probe_server(
-                port=self._settings.worker_probe_port,
-                check_ready=self.is_ready,
-            )
-
-        self._nc = await nats.connect(self._settings.nats_url)
         try:
+            if self._settings.worker_probe_port > 0:
+                probe_server = await start_probe_server(
+                    port=self._settings.worker_probe_port,
+                    check_ready=self.is_ready,
+                )
+
+            self._nc = await nats.connect(self._settings.nats_url)
             js = self._nc.jetstream()
             await self.ensure_streams(js)
             psub = await js.pull_subscribe(

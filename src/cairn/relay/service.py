@@ -101,6 +101,8 @@ class OutboxRelay:
     async def _ensure_connected(self) -> Any:
         if self._nc is not None and self._nc.is_connected and self._js is not None:
             return self._js
+        if self._nc is not None:
+            await self.close()
 
         self._nc = await nats.connect(self._settings.nats_url)
         self._js = self._nc.jetstream()
