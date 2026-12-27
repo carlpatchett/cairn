@@ -94,7 +94,13 @@ class FastRouter:
             metadata.get("scheduled_maintenance") is True or metadata.get("maintenance") is True
         )
         if maint_match or is_meta_maint:
-            quote = maint_match.group(0) if maint_match else title.strip()
+            quote = (
+                maint_match.group(0)
+                if maint_match is not None
+                else (title.strip()[:160] or body.strip()[:160])
+            )
+            if not quote:
+                return None
             return TriageDraft(
                 severity="SEV-4",
                 category="scheduled_maintenance",
@@ -126,8 +132,14 @@ class FastRouter:
             quote = (
                 flap_match.group(0)
                 if flap_match is not None
-                else (auto_rec_match.group(0) if auto_rec_match is not None else title.strip())
+                else (
+                    auto_rec_match.group(0)
+                    if auto_rec_match is not None
+                    else (title.strip()[:160] or body.strip()[:160])
+                )
             )
+            if not quote:
+                return None
             return TriageDraft(
                 severity="SEV-4",
                 category="healthcheck_flap",

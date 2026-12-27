@@ -33,6 +33,14 @@ class TriagePipeline:
         self._llm = llm
         self._router = router if router is not None else FastRouter()
 
+    async def _get_existing_verdict(self, incident_id: UUID) -> TriageVerdict:
+        detail = await self._repo.get_incident_detail(incident_id)
+        if detail is None or detail.triage_verdict is None:
+            raise RuntimeError(
+                f"Incident {incident_id} is already finalized but has no persisted triage_verdict"
+            )
+        return detail.triage_verdict
+
     async def process_incident(self, incident_id: UUID) -> TriageVerdict:
         """Execute the 4-stage triage pipeline for ``incident_id`` and persist the verdict."""
         started = time.perf_counter()
@@ -44,6 +52,10 @@ class TriagePipeline:
             if incident is None:
                 raise LookupError(f"Incident {incident_id} not found")
 
+            if incident.status in ("TRIAGED", "NEEDS_HUMAN_REVIEW"):
+                root_span.set_attribute("cairn.short_circuited", True)
+                return await self._get_existing_verdict(incident_id)
+
             incident_text = f"{incident.title}\n{incident.body}"
 
             with _TRACER.start_as_current_span("triage.embed_and_retrieve"):
@@ -51,7 +63,10 @@ class TriagePipeline:
                 if not embeddings:
                     raise RuntimeError("Embedding provider returned no vectors")
                 embedding = embeddings[0]
-                await self._repo.set_incident_processing(incident_id, embedding)
+                claimed = await self._repo.set_incident_processing(incident_id, embedding)
+                if not claimed:
+                    root_span.set_attribute("cairn.short_circuited", True)
+                    return await self._get_existing_verdict(incident_id)
 
                 retrieved_chunks = await self._repo.hybrid_rrf_search(
                     query_text=incident_text,

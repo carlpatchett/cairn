@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from cairn.config import Settings
 from cairn.guardrails.citations import verify_triage_draft
@@ -404,3 +405,108 @@ async def test_openai_and_anthropic_llm_providers_parse_structured_output() -> N
         an_res = await an.extract_triage("Lag", "Indexing lag", "search-indexer", [], [])
         assert an_res.draft.severity == "SEV-3"
         assert an_res.completion_tokens == 40
+
+
+def test_fast_router_handles_whitespace_only_title_with_maintenance_metadata() -> None:
+    router = FastRouter()
+
+    draft_from_body = router.try_route(
+        title="   \n\t ",
+        body="Routine index compaction window for search-indexer.",
+        service_hint="search-indexer",
+        metadata={"maintenance": True},
+    )
+    assert draft_from_body is not None
+    assert draft_from_body.severity == "SEV-4"
+    assert draft_from_body.evidence[0].verbatim_quote == (
+        "Routine index compaction window for search-indexer."
+    )
+
+    # Whitespace-only title AND body escalates cleanly instead of raising ValidationError
+    escalated = router.try_route(
+        title="   ",
+        body="  \n ",
+        service_hint="search-indexer",
+        metadata={"maintenance": True},
+    )
+    assert escalated is None
+
+
+def test_verify_triage_draft_rejects_runbook_ref_pointing_to_postmortem_chunk() -> None:
+    incident_text = "Checkout API 500s\nErrors spiking on checkout-api."
+    postmortem_chunk = _make_chunk(
+        doc_slug="pm-2026-05-checkout",
+        doc_type="postmortem",
+        service="checkout-api",
+        section_anchor="timeline",
+        heading="Timeline",
+        content="Outage started after bad migration.",
+    )
+
+    draft = TriageDraft(
+        severity="SEV-2",
+        category="database",
+        primary_service="checkout-api",
+        blast_radius="checkout errors",
+        recommended_runbook_ref="pm-2026-05-checkout#timeline",
+        matched_postmortem_slug="pm-2026-05-checkout",
+        summary="Checkout errors matching past postmortem.",
+        evidence=[],
+    )
+
+    result = verify_triage_draft(draft, incident_text, retrieved_chunks=[postmortem_chunk])
+
+    assert result.passed is False
+    assert any("recommended_runbook_ref" in err for err in result.errors)
+    assert result.sanitized_draft.recommended_runbook_ref is None
+    assert result.sanitized_draft.matched_postmortem_slug == "pm-2026-05-checkout"
+
+
+@pytest.mark.asyncio
+async def test_live_llm_provider_retry_exhaustion_and_malformed_payload() -> None:
+    attempts = 0
+
+    def always_503(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(503, json={"error": "service unavailable"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(always_503)) as client:
+        provider = OpenAICompatibleLLMProvider(
+            api_key="test-key",
+            model="gpt-4o-mini",
+            client=client,
+            max_retries=1,
+        )
+        with pytest.raises(httpx.HTTPStatusError):
+            await provider.extract_triage("Outage", "503 errors", "checkout-api", [], [])
+    assert attempts == 2
+
+    def invalid_json_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "not valid json"}}]},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(invalid_json_handler)) as client:
+        provider = OpenAICompatibleLLMProvider(
+            api_key="test-key",
+            model="gpt-4o-mini",
+            client=client,
+            max_retries=0,
+        )
+        with pytest.raises(ValidationError):
+            await provider.extract_triage("Outage", "503 errors", "checkout-api", [], [])
+
+    def missing_choices_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"unexpected": True})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(missing_choices_handler)) as client:
+        provider = OpenAICompatibleLLMProvider(
+            api_key="test-key",
+            model="gpt-4o-mini",
+            client=client,
+            max_retries=0,
+        )
+        with pytest.raises(ValueError, match="missing choices"):
+            await provider.extract_triage("Outage", "503 errors", "checkout-api", [], [])

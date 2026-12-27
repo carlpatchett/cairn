@@ -14,6 +14,7 @@ from cairn.llm.providers import LLMCompletion, RuleBackedReplayLLMProvider
 from cairn.models import (
     CandidateCluster,
     EvidenceDraft,
+    IncidentDetailResponse,
     IncidentRecord,
     IncidentStatus,
     RetrievedKBChunk,
@@ -33,12 +34,17 @@ class _FakeRepo:
         chunks: list[RetrievedKBChunk],
         candidates: list[CandidateCluster] | None = None,
         duplicate_result: bool = False,
+        set_processing_result: bool = True,
+        existing_verdict: TriageVerdict | None = None,
     ) -> None:
         self.incident = incident
         self.chunks = chunks
         self.candidates = candidates or []
         self.duplicate_result = duplicate_result
+        self.set_processing_result = set_processing_result
+        self.existing_verdict = existing_verdict
         self.processing_called = False
+        self.retrieval_called = False
         self.committed_verdict: TriageVerdict | None = None
         self.committed_citations: list[VerifiedCitation] = []
         self.committed_status: IncidentStatus | None = None
@@ -49,6 +55,15 @@ class _FakeRepo:
             return self.incident
         return None
 
+    async def get_incident_detail(self, incident_id: UUID) -> IncidentDetailResponse | None:
+        if incident_id != self.incident.id:
+            return None
+        return IncidentDetailResponse(
+            incident=self.incident,
+            triage_verdict=self.existing_verdict,
+            citations=[],
+        )
+
     async def set_incident_processing(
         self,
         incident_id: UUID,
@@ -57,7 +72,7 @@ class _FakeRepo:
         assert incident_id == self.incident.id
         assert len(embedding) > 0
         self.processing_called = True
-        return True
+        return self.set_processing_result
 
     async def hybrid_rrf_search(
         self,
@@ -66,6 +81,7 @@ class _FakeRepo:
         top_k: int = 5,
         rrf_k: int = 60,
     ) -> list[RetrievedKBChunk]:
+        self.retrieval_called = True
         return list(self.chunks[:top_k])
 
     async def find_candidate_clusters(
@@ -317,3 +333,79 @@ async def test_pipeline_happy_path_with_rule_backed_replay_provider() -> None:
     assert verdict.is_duplicate is True
     assert repo.committed_status == "TRIAGED"
     assert len(repo.committed_citations) >= 1
+
+
+@pytest.mark.asyncio
+async def test_pipeline_short_circuits_already_triaged_incident_without_llm() -> None:
+    now = datetime.now(UTC)
+    triaged_incident = _make_incident().model_copy(update={"status": "TRIAGED"})
+    existing_verdict = TriageVerdict(
+        incident_id=triaged_incident.id,
+        severity="SEV-2",
+        category="authentication",
+        primary_service="auth-token-service",
+        blast_radius="token issuance",
+        is_duplicate=False,
+        summary="Previously triaged verdict.",
+        routing_tier="tier2_llm",
+        model_name="rule-backed-replay-v1",
+        prompt_tokens=0,
+        completion_tokens=0,
+        estimated_cost_usd=0.0,
+        latency_ms=12.5,
+        guardrail_passed=True,
+        guardrail_repairs=0,
+        unverified_claims=[],
+        created_at=now,
+    )
+
+    repo = _FakeRepo(
+        incident=triaged_incident,
+        chunks=[_make_chunk()],
+        existing_verdict=existing_verdict,
+    )
+    llm = _RecordingLLM(drafts=[])
+    pipeline = TriagePipeline(
+        repo=repo,  # type: ignore[arg-type]
+        embedder=OfflineDeterministicEmbedder(dim=256),
+        llm=llm,
+    )
+
+    verdict = await pipeline.process_incident(triaged_incident.id)
+    assert verdict == existing_verdict
+    assert llm.calls == []
+    assert repo.retrieval_called is False
+    assert repo.committed_verdict is None
+
+    # Also verify short-circuit when set_incident_processing returns False (race condition)
+    pending_incident = _make_incident()
+    race_verdict = existing_verdict.model_copy(update={"incident_id": pending_incident.id})
+    race_repo = _FakeRepo(
+        incident=pending_incident,
+        chunks=[_make_chunk()],
+        set_processing_result=False,
+        existing_verdict=race_verdict,
+    )
+    race_llm = _RecordingLLM(drafts=[])
+    race_pipeline = TriagePipeline(
+        repo=race_repo,  # type: ignore[arg-type]
+        embedder=OfflineDeterministicEmbedder(dim=256),
+        llm=race_llm,
+    )
+    returned = await race_pipeline.process_incident(pending_incident.id)
+    assert returned == race_verdict
+    assert race_llm.calls == []
+    assert race_repo.retrieval_called is False
+
+
+@pytest.mark.asyncio
+async def test_pipeline_raises_lookup_error_when_incident_missing() -> None:
+    repo = _FakeRepo(incident=_make_incident(), chunks=[])
+    pipeline = TriagePipeline(
+        repo=repo,  # type: ignore[arg-type]
+        embedder=OfflineDeterministicEmbedder(dim=256),
+        llm=RuleBackedReplayLLMProvider(),
+    )
+
+    with pytest.raises(LookupError, match="not found"):
+        await pipeline.process_incident(uuid4())
