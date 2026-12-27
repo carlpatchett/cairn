@@ -83,8 +83,12 @@ CREATE TABLE IF NOT EXISTS outbox_events (
     payload JSONB NOT NULL,
     traceparent TEXT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    locked_until TIMESTAMPTZ NULL,
     published_at TIMESTAMPTZ NULL
 );
+
+ALTER TABLE outbox_events
+    ADD COLUMN IF NOT EXISTS locked_until TIMESTAMPTZ NULL;
 
 CREATE INDEX IF NOT EXISTS idx_outbox_unpublished
     ON outbox_events (created_at)

@@ -39,6 +39,7 @@ from cairn.models import (
 _MIGRATIONS_DIR = Path(__file__).parent / "migrations"
 _SCHEMA_NAME_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
 _FTS_TOKEN_RE = re.compile(r"[a-zA-Z0-9]+")
+_FTS_BOOL_WORDS = frozenset({"or", "and", "not"})
 _MAX_FTS_TOKENS = 32
 
 
@@ -67,9 +68,11 @@ def _normalize_vector(vec: Sequence[float]) -> list[float]:
 
 
 def _sanitize_fts_query(query_text: str) -> str:
-    """Strip punctuation noise and cap token count for safe websearch_to_tsquery."""
-    tokens = _FTS_TOKEN_RE.findall(query_text)[:_MAX_FTS_TOKENS]
-    return " ".join(tokens)
+    """Strip punctuation noise, boolean keywords, and cap tokens for websearch_to_tsquery."""
+    tokens = [
+        tok for tok in _FTS_TOKEN_RE.findall(query_text) if tok.lower() not in _FTS_BOOL_WORDS
+    ][:_MAX_FTS_TOKENS]
+    return " OR ".join(tokens)
 
 
 def _row_to_incident(row: tuple[Any, ...]) -> IncidentRecord:
@@ -290,23 +293,33 @@ class CairnRepository:
             return _row_to_incident(existing_row), False
 
     async def claim_unpublished_outbox_batch(self, limit: int = 32) -> list[OutboxEvent]:
-        """Read up to ``limit`` unpublished outbox events using SKIP LOCKED."""
+        """Atomically lease up to ``limit`` unpublished outbox events using SKIP LOCKED."""
         async with self._pool.connection() as conn:
             cur = await conn.execute(
                 """
-                SELECT id, aggregate_id, topic, payload, traceparent, created_at, published_at
-                FROM outbox_events
-                WHERE published_at IS NULL
-                ORDER BY created_at ASC, id ASC
-                LIMIT %s
-                FOR UPDATE SKIP LOCKED
+                WITH claimed AS (
+                    SELECT id
+                    FROM outbox_events
+                    WHERE published_at IS NULL
+                      AND (locked_until IS NULL OR locked_until < now())
+                    ORDER BY created_at ASC, id ASC
+                    LIMIT %s
+                    FOR UPDATE SKIP LOCKED
+                )
+                UPDATE outbox_events o
+                SET locked_until = now() + interval '15 seconds'
+                FROM claimed
+                WHERE o.id = claimed.id
+                RETURNING
+                    o.id, o.aggregate_id, o.topic, o.payload,
+                    o.traceparent, o.created_at, o.published_at
                 """,
                 (limit,),
             )
             rows = await cur.fetchall()
             await conn.commit()
 
-        return [
+        events = [
             OutboxEvent(
                 id=row[0],
                 aggregate_id=row[1],
@@ -318,6 +331,8 @@ class CairnRepository:
             )
             for row in rows
         ]
+        events.sort(key=lambda ev: (ev.created_at, ev.id))
+        return events
 
     async def mark_outbox_published(self, outbox_ids: Sequence[UUID]) -> None:
         """Mark the given outbox event IDs as published."""
@@ -410,15 +425,19 @@ class CairnRepository:
                         c.id ASC
                     LIMIT 20
                 ),
-                vec AS (
+                vec_top AS (
                     SELECT
                         c.id AS chunk_id,
-                        ROW_NUMBER() OVER (
-                            ORDER BY c.embedding <=> %s::vector ASC, c.id ASC
-                        ) AS r
+                        c.embedding <=> %s::vector AS dist
                     FROM kb_chunks c
-                    ORDER BY c.embedding <=> %s::vector ASC, c.id ASC
+                    ORDER BY c.embedding <=> %s::vector ASC
                     LIMIT 20
+                ),
+                vec AS (
+                    SELECT
+                        chunk_id,
+                        ROW_NUMBER() OVER (ORDER BY dist ASC, chunk_id ASC) AS r
+                    FROM vec_top
                 ),
                 fused AS (
                     SELECT
@@ -535,6 +554,29 @@ class CairnRepository:
         vec_literal = _format_vector(norm_embedding)
 
         async with self._pool.connection() as conn:
+            cur_inc = await conn.execute(
+                """
+                SELECT status, cluster_id
+                FROM incidents
+                WHERE id = %s
+                FOR UPDATE
+                """,
+                (incident_id,),
+            )
+            inc_row = await cur_inc.fetchone()
+            if inc_row is not None and inc_row[1] is not None:
+                existing_cluster_id = cast(UUID, inc_row[1])
+                cur_existing_verdict = await conn.execute(
+                    "SELECT is_duplicate FROM triage_verdicts WHERE incident_id = %s",
+                    (incident_id,),
+                )
+                existing_verdict_row = await cur_existing_verdict.fetchone()
+                existing_is_duplicate = (
+                    bool(existing_verdict_row[0]) if existing_verdict_row is not None else False
+                )
+                await conn.commit()
+                return existing_cluster_id, existing_is_duplicate
+
             cur = await conn.execute(
                 """
                 SELECT

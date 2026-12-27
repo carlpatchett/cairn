@@ -358,3 +358,115 @@ async def test_isolated_schema_migration_and_helper_methods(
     filtered = await repo.list_incidents_keyset(status="FAILED", service="search-indexer")
     assert [item.id for item in filtered.items] == [inc.id]
 
+
+@pytest.mark.asyncio
+async def test_hybrid_rrf_search_fuses_fts_and_vector_despite_noise_tokens(
+    repo: CairnRepository,
+) -> None:
+    """Query with matching KB terms plus extra noise/boolean tokens produces a fused
+    FTS + vector RRF score strictly greater than a vector-only rank-1 score.
+    """
+    embedder = OfflineDeterministicEmbedder(dim=256)
+    runbook_md = (
+        "# Checkout DB Pool Runbook\n\n"
+        "## Mitigation\n"
+        "Restart stuck worker pods and raise max_connections when pool saturates.\n"
+    )
+    drafts = chunk_markdown("checkout-db-pool", runbook_md)
+    embeddings = await embedder.embed([f"{d.heading}\n{d.content}" for d in drafts])
+    await repo.upsert_kb_document(
+        slug="checkout-db-pool",
+        doc_type="runbook",
+        service="checkout-api",
+        title="Checkout DB Pool Runbook",
+        raw_markdown=runbook_md,
+        chunks=list(zip(drafts, embeddings, strict=True)),
+    )
+
+    noisy_query = (
+        "2026-12-27T16:40:00Z deploy-998877 AND NOT OR "
+        "max_connections pool saturates zxqv_unseen_token"
+    )
+    rrf_k = 60
+    results = await repo.hybrid_rrf_search(
+        query_text=noisy_query,
+        query_embedding=embeddings[0],
+        top_k=5,
+        rrf_k=rrf_k,
+    )
+
+    assert len(results) >= 1
+    assert results[0].doc_slug == "checkout-db-pool"
+    assert results[0].rrf_score > 1.0 / (rrf_k + 1)
+
+
+@pytest.mark.asyncio
+async def test_commit_triage_verdict_and_cluster_is_idempotent_on_redelivery(
+    repo: CairnRepository,
+) -> None:
+    """Calling commit_triage_verdict_and_cluster twice for the same incident_id
+    does not inflate incident_count or flip is_duplicate.
+    """
+    vec = _unit_vec(7)
+    req = IncidentCreateRequest(
+        source="alertmanager",
+        service_hint="checkout-api",
+        title="checkout-api redelivery test",
+        body="PoolTimeoutError during worker redelivery",
+    )
+    inc, _ = await repo.ingest_incident_with_outbox(req, None, None)
+    await repo.set_incident_processing(inc.id, vec)
+
+    verdict = _make_verdict(inc.id, severity="SEV-2", primary_service="checkout-api")
+    cluster_id_1, is_dup_1 = await repo.commit_triage_verdict_and_cluster(
+        incident_id=inc.id,
+        incident_title=inc.title,
+        embedding=vec,
+        verdict=verdict,
+        citations=[],
+        final_status="TRIAGED",
+    )
+    cluster_id_2, is_dup_2 = await repo.commit_triage_verdict_and_cluster(
+        incident_id=inc.id,
+        incident_title=inc.title,
+        embedding=vec,
+        verdict=verdict,
+        citations=[],
+        final_status="TRIAGED",
+    )
+
+    assert cluster_id_1 == cluster_id_2
+    assert is_dup_1 is False
+    assert is_dup_2 is False
+
+    clusters = await repo.list_clusters_keyset(limit=10)
+    matched = [c for c in clusters.items if c.id == cluster_id_1]
+    assert len(matched) == 1
+    assert matched[0].incident_count == 1
+
+
+@pytest.mark.asyncio
+async def test_outbox_claim_leases_rows_across_commit(
+    repo: CairnRepository,
+) -> None:
+    """A second immediate claim_unpublished_outbox_batch returns [] while rows are leased."""
+    req = IncidentCreateRequest(
+        source="api",
+        service_hint="auth-token-service",
+        title="Token signing latency",
+        body="KMS request timeout on auth-token-service",
+    )
+    inc, created = await repo.ingest_incident_with_outbox(req, None, None)
+    assert created is True
+
+    first_claim = await repo.claim_unpublished_outbox_batch(limit=10)
+    assert len(first_claim) == 1
+    assert first_claim[0].aggregate_id == inc.id
+
+    second_claim = await repo.claim_unpublished_outbox_batch(limit=10)
+    assert second_claim == []
+
+    await repo.mark_outbox_published([first_claim[0].id])
+    assert await repo.claim_unpublished_outbox_batch(limit=10) == []
+
+
