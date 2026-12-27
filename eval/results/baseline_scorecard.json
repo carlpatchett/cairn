@@ -1,0 +1,13 @@
+{
+  "total_cases": 54,
+  "severity_accuracy": 0.9444,
+  "retrieval_recall_at_3": 1.0,
+  "cluster_f1": 0.8571,
+  "unverified_citation_rate": 0.0,
+  "adversarial_catch_rate": 1.0,
+  "tier1_routed_count": 6,
+  "p50_latency_ms": 3.585,
+  "p95_latency_ms": 5.007,
+  "total_estimated_cost_usd": 0.0,
+  "passed_gates": true
+}

@@ -1,0 +1,108 @@
+x-cairn-env: &cairn-env
+  CAIRN_DATABASE_URL: postgresql://cairn:cairn@postgres:5432/cairn
+  CAIRN_NATS_URL: nats://nats:4222
+  CAIRN_LLM_PROVIDER: ${CAIRN_LLM_PROVIDER:-offline}
+  CAIRN_EMBED_PROVIDER: ${CAIRN_EMBED_PROVIDER:-offline}
+  CAIRN_EMBED_DIM: "256"
+  CAIRN_API_TOKEN: ${CAIRN_API_TOKEN:-}
+  CAIRN_OTLP_ENDPOINT: ${CAIRN_OTLP_ENDPOINT:-}
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: cairn
+      POSTGRES_PASSWORD: cairn
+      POSTGRES_DB: cairn
+    ports:
+      - "127.0.0.1:5439:5432"
+    volumes:
+      - cairn_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cairn -d cairn"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  nats:
+    image: nats:2.10-alpine
+    command: ["-js", "-m", "8222"]
+    ports:
+      - "127.0.0.1:4229:4222"
+      - "127.0.0.1:8229:8222"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8222/healthz || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  jaeger:
+    profiles: ["observability"]
+    image: jaegertracing/all-in-one:latest
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "127.0.0.1:16686:16686"
+      - "127.0.0.1:4318:4318"
+
+  cairn-seed:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: cairn:local
+    command: ["cairn-seed"]
+    environment: *cairn-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  cairn-api:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: cairn:local
+    command: ["cairn-api"]
+    environment: *cairn-env
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  cairn-relay:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: cairn:local
+    command: ["cairn-relay"]
+    environment: *cairn-env
+    ports:
+      - "127.0.0.1:8081:8081"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+
+  cairn-worker:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: cairn:local
+    command: ["cairn-worker"]
+    environment: *cairn-env
+    ports:
+      - "127.0.0.1:8082:8082"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+
+volumes:
+  cairn_pgdata:
